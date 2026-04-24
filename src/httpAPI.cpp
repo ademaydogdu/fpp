@@ -1,0 +1,1041 @@
+/*
+ * This file is part of the Falcon Player (FPP) and is Copyright (C)
+ * 2013-2022 by the Falcon Player Developers.
+ *
+ * The Falcon Player (FPP) is free software, and is covered under
+ * multiple Open Source licenses.  Please see the included 'LICENSES'
+ * file for descriptions of what files are covered by each license.
+ *
+ * This source file is covered under the LGPL v2.1 as described in the
+ * included LICENSE.LGPL file.
+ */
+
+// Include drogon framework header before FPP headers to avoid
+// macro conflicts between trantor's LOG_* macros and FPP's LogLevel enum
+#include <drogon/HttpAppFramework.h>
+#undef LOG_WARN
+#undef LOG_INFO
+#undef LOG_DEBUG
+
+#include "fpp-pch.h"
+
+// Defined in fppd.cpp; setting it to 0 breaks the main loop and triggers
+// FPP's normal shutdown sequence, same as SIGQUIT or a graceful stop.
+extern volatile int runMainFPPDLoop;
+
+#ifdef PLATFORM_OSX
+#include <sys/sysctl.h>
+#else
+#include <sys/ioctl.h>
+#include <sys/sysinfo.h>
+#endif
+
+#include <netinet/in.h>
+#include <arpa/inet.h>
+
+#include <cstdlib>
+#include <ctime>
+#include <cxxabi.h>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <list>
+#include <stdint.h>
+#include <string>
+#include <vector>
+
+#include "MultiSync.h"
+#include "OutputMonitor.h"
+#include "Player.h"
+#include "Plugins.h"
+#include "Scheduler.h"
+#include "Sequence.h"
+#include "Warnings.h"
+#include "common.h"
+#include "e131bridge.h"
+#include "effects.h"
+#include "fppversion.h"
+#include "gpio.h"
+#include "log.h"
+#include "mqtt.h"
+#include "settings.h"
+#include "channeloutput/channeloutputthread.h"
+#include "channeloutput/ChannelOutputSetup.h"
+#include "channeltester/ChannelTester.h"
+#include "commands/Commands.h"
+#include "mediaoutput/MediaOutputBase.h"
+#include "mediaoutput/MediaOutputStatus.h"
+#include "mediaoutput/mediaoutput.h"
+#include "overlays/PixelOverlay.h"
+#include "playlist/Playlist.h"
+#include "sensors/Sensors.h"
+
+#include "httpAPI.h"
+
+static std::time_t startupTime = std::time(nullptr);
+static bool piPowerBad = false;
+
+/*
+ Build a Status JSON String
+*/
+void GetCurrentFPPDStatus(Json::Value& result) {
+    static std::string UUID = getSetting("SystemUUID");
+    static std::string host_name = getSetting("HostName");
+    static std::string host_description = getSetting("HostDescription");
+    static std::string fpp_version = getFPPVersion();
+    static std::string fppd_branch = getFPPBranch();
+    static std::string platform = getPlatform();
+
+    int mode = getFPPmode();
+    result["fppd"] = "running";
+    result["version"] = fpp_version;
+    result["branch"] = fppd_branch;
+    result["platform"] = platform;
+    result["uuid"] = UUID;
+    result["host_name"] = host_name;
+    result["host_description"] = host_description;
+    result["mode"] = mode;
+    result["mode_name"] = toStdStringAndFree(modeToString(getFPPmode()));
+    result["status"] = Player::INSTANCE.GetStatus();
+    result["bridging"] = HasBridgeData();
+    result["multisync"] = multiSync->isMultiSyncEnabled();
+    result["powerBad"] = piPowerBad;
+
+    result["channelInputsEnabled"] = InputsEnabled();
+    result["channelOutputsEnabled"] = HasUniverseOutputs();
+
+    if (ChannelTester::INSTANCE.Testing()) {
+        result["status_name"] = "testing";
+    } else {
+        switch (result["status"].asInt()) {
+        case FPP_STATUS_IDLE:
+            result["status_name"] = "idle";
+            break;
+        case FPP_STATUS_PLAYLIST_PLAYING:
+            result["status_name"] = "playing";
+            break;
+        case FPP_STATUS_STOPPING_GRACEFULLY:
+            result["status_name"] = "stopping gracefully";
+            break;
+        case FPP_STATUS_STOPPING_GRACEFULLY_AFTER_LOOP:
+            result["status_name"] = "stopping gracefully after loop";
+            break;
+        case FPP_STATUS_STOPPING_NOW:
+            result["status_name"] = "stopping now";
+            break;
+        case FPP_STATUS_PLAYLIST_PAUSED:
+            result["status_name"] = "paused";
+            break;
+        default:
+            result["status_name"] = "unknown";
+        }
+    }
+
+    result["volume"] = getVolume();
+
+    auto t = std::time(nullptr);
+    auto tm = *std::localtime(&t);
+    std::stringstream sstr;
+    sstr << std::put_time(&tm, "%a %b %d %H:%M:%S %Z %Y");
+    std::string str = sstr.str();
+    result["time"] = str;
+
+    std::string fmt = getSetting("TimeFormat");
+    replaceAll(fmt, "%M", "%M:%S");
+    result["timeStrFull"] = GetTimeStr(fmt.c_str());
+    result["timeStr"] = GetTimeStr(getSetting("TimeFormat"));
+    result["dateStr"] = GetDateStr(getSetting("DateFormat"));
+
+    // FPPD process uptime (time since fppd started)
+    int totalseconds = (int)(std::time(nullptr) - startupTime);
+    int days = totalseconds / 86400;
+    int hours = (totalseconds % 86400) / 3600;
+    int minutes = (totalseconds % 3600) / 60;
+    int seconds = totalseconds % 60;
+
+    result["uptime"] = secondsToTime(totalseconds);
+    result["uptimeTotalSeconds"] = totalseconds;
+    result["uptimeSeconds"] = seconds;
+    result["uptimeMinutes"] = minutes;
+    result["uptimeHours"] = hours;
+    result["uptimeDays"] = days;
+
+    std::stringstream totalTime;
+    totalTime << days << " days, " << hours << " hours, " << minutes << " minutes, " << seconds << " seconds";
+    result["uptimeStr"] = totalTime.str();
+
+    // System uptime
+    int systemUptimeSecs = 0;
+#ifdef PLATFORM_OSX
+    struct timeval boot;
+    struct timeval now;
+    int mib[] = { CTL_KERN, KERN_BOOTTIME };
+    size_t size = sizeof(boot);
+    if (sysctl(mib, 2, &boot, &size, 0, 0) == 0 && gettimeofday(&now, 0) == 0) {
+        systemUptimeSecs = (int)(now.tv_sec - boot.tv_sec);
+    }
+#else
+    struct sysinfo sysInf;
+    if (sysinfo(&sysInf) == 0) {
+        systemUptimeSecs = (int)sysInf.uptime;
+    }
+#endif
+    result["systemUptimeTotalSeconds"] = systemUptimeSecs;
+
+    Sensors::INSTANCE.reportSensors(result);
+    for (auto& warn : WarningHolder::GetWarnings()) {
+        result["warnings"].append(warn.message());
+        result["warningInfo"].append(warn);
+    }
+    if (mode == 1) {
+        // bridge mode only returns the base information
+        return;
+    }
+
+    // MQTT
+    result["MQTT"]["configured"] = false;
+    result["MQTT"]["connected"] = false;
+    if (mqtt) {
+        result["MQTT"]["configured"] = true;
+        result["MQTT"]["connected"] = mqtt->IsConnected();
+    }
+
+    if (getFPPmode() == REMOTE_MODE) {
+        int secsElapsed = 0;
+        int secsRemaining = 0;
+        std::string seqFilename;
+        std::string mediaFilename;
+        if (sequence->IsSequenceRunning()) {
+            seqFilename = sequence->m_seqFilename;
+            secsElapsed = sequence->m_seqMSElapsed / 1000;
+            secsRemaining = sequence->m_seqMSRemaining / 1000;
+        }
+        if (mediaOutput) {
+            mediaFilename = mediaOutput->m_mediaFilename;
+            secsElapsed = mediaOutputStatus.secondsElapsed;
+            secsRemaining = mediaOutputStatus.secondsRemaining;
+        }
+
+        if (seqFilename != "" || mediaFilename != "") {
+            result["status"] = 1;
+            result["status_name"] = "playing";
+        }
+
+        result["playlist"] = seqFilename;
+        result["sequence_filename"] = seqFilename;
+        result["media_filename"] = mediaFilename.substr(mediaFilename.find_last_of("/\\") + 1);
+        result["current_sequence"] = seqFilename;
+        result["current_song"] = result["media_filename"];
+        result["seconds_played"] = std::to_string(secsElapsed);
+        result["seconds_elapsed"] = std::to_string(secsElapsed);
+        result["seconds_remaining"] = std::to_string(secsRemaining);
+        result["time_elapsed"] = secondsToTime(secsElapsed);
+        result["time_remaining"] = secondsToTime(secsRemaining);
+    } else {
+        std::string NextPlaylist = scheduler->GetNextPlaylistName();
+        std::string NextPlaylistStart = scheduler->GetNextPlaylistStartStr();
+        result["next_playlist"]["playlist"] = NextPlaylist;
+        result["next_playlist"]["start_time"] = NextPlaylistStart;
+
+        Player::INSTANCE.GetCurrentStatus(result);
+        result["scheduler"] = scheduler->GetInfo();
+    }
+}
+
+/*
+ *
+ */
+APIServer::APIServer() {
+}
+
+/*
+ *
+ */
+APIServer::~APIServer() {
+    drogon::app().quit();
+    // Release our reference. In-flight drogon requests captured m_pr by value
+    // (shared_ptr), so the PlayerResource stays alive until the last request
+    // completes — no use-after-free regardless of when drogon threads finish.
+    m_pr.reset();
+}
+
+/*
+ *
+ */
+void APIServer::Init(void) {
+    m_pr = std::make_shared<PlayerResource>();
+
+    auto& app = drogon::app();
+
+    // Register all handlers with path patterns that match the old libhttpserver routes.
+    // The "true" flag in the old register_resource() meant "family" (prefix match),
+    // so we register with {1} catch-all patterns.
+
+    // PlayerResource (/fppd/*)
+    auto handleFppd = [pr = m_pr](const HttpRequestPtr& req,
+                                  std::function<void(const HttpResponsePtr&)>&& callback) {
+        HttpResponsePtr resp;
+        if (req->method() == drogon::Get || req->isHead())
+            resp = pr->render_GET(req);
+        else if (req->method() == drogon::Post)
+            resp = pr->render_POST(req);
+        else if (req->method() == drogon::Put)
+            resp = pr->render_PUT(req);
+        else if (req->method() == drogon::Delete)
+            resp = pr->render_DELETE(req);
+        else
+            resp = makeStringResponse("Method Not Allowed", 405);
+        callback(resp);
+    };
+    // Register /fppd exact match first; the catch-all regex is registered after
+    // the more specific /fppd/* routes below so they take priority.
+    app.registerHandler("/fppd", handleFppd, {drogon::Get, drogon::Post, drogon::Put, drogon::Delete, drogon::Head});
+
+    // OutputMonitor (/fppd/ports/*)
+    auto handlePorts = [](const HttpRequestPtr& req,
+                          std::function<void(const HttpResponsePtr&)>&& callback) {
+        callback(OutputMonitor::INSTANCE.render_GET(req));
+    };
+    app.registerHandlerViaRegex("/fppd/ports", handlePorts, {drogon::Get, drogon::Head});
+    app.registerHandlerViaRegex("/fppd/ports/.*", handlePorts, {drogon::Get, drogon::Head});
+
+    // ChannelTester (/fppd/testing/*)
+    auto handleTesting = [](const HttpRequestPtr& req,
+                            std::function<void(const HttpResponsePtr&)>&& callback) {
+        HttpResponsePtr resp;
+        if (req->method() == drogon::Get || req->isHead())
+            resp = ChannelTester::INSTANCE.render_GET(req);
+        else if (req->method() == drogon::Post)
+            resp = ChannelTester::INSTANCE.render_POST(req);
+        else
+            resp = makeStringResponse("Method Not Allowed", 405);
+        callback(resp);
+    };
+    app.registerHandlerViaRegex("/fppd/testing(/.*)?", handleTesting, {drogon::Get, drogon::Post, drogon::Head});
+
+    // PlayerResource catch-all for all other /fppd/* paths (registered AFTER
+    // specific /fppd/ports and /fppd/testing routes so they match first)
+    app.registerHandlerViaRegex("/fppd/.*", handleFppd, {drogon::Get, drogon::Post, drogon::Put, drogon::Delete, drogon::Head});
+
+    // PixelOverlayManager (/models/*, /overlays/*)
+    auto handleModels = [](const HttpRequestPtr& req,
+                           std::function<void(const HttpResponsePtr&)>&& callback) {
+        HttpResponsePtr resp;
+        if (req->method() == drogon::Get || req->isHead())
+            resp = PixelOverlayManager::INSTANCE.render_GET(req);
+        else if (req->method() == drogon::Post)
+            resp = PixelOverlayManager::INSTANCE.render_POST(req);
+        else if (req->method() == drogon::Put)
+            resp = PixelOverlayManager::INSTANCE.render_PUT(req);
+        else
+            resp = makeStringResponse("Method Not Allowed", 405);
+        callback(resp);
+    };
+    app.registerHandler("/models", handleModels, {drogon::Get, drogon::Post, drogon::Put, drogon::Head});
+    app.registerHandlerViaRegex("/models/.*", handleModels, {drogon::Get, drogon::Post, drogon::Put, drogon::Head});
+    app.registerHandler("/overlays", handleModels, {drogon::Get, drogon::Post, drogon::Put, drogon::Head});
+    app.registerHandlerViaRegex("/overlays/.*", handleModels, {drogon::Get, drogon::Post, drogon::Put, drogon::Head});
+
+    // CommandManager (/command/*, /commands/*, /commandPresets/*)
+    auto handleCommands = [](const HttpRequestPtr& req,
+                             std::function<void(const HttpResponsePtr&)>&& callback) {
+        HttpResponsePtr resp;
+        if (req->method() == drogon::Get || req->isHead())
+            resp = CommandManager::INSTANCE.render_GET(req);
+        else if (req->method() == drogon::Post)
+            resp = CommandManager::INSTANCE.render_POST(req);
+        else
+            resp = makeStringResponse("Method Not Allowed", 405);
+        callback(resp);
+    };
+    app.registerHandler("/command", handleCommands, {drogon::Get, drogon::Post, drogon::Head});
+    app.registerHandlerViaRegex("/command/.*", handleCommands, {drogon::Get, drogon::Post, drogon::Head});
+    app.registerHandler("/commands", handleCommands, {drogon::Get, drogon::Post, drogon::Head});
+    app.registerHandlerViaRegex("/commands/.*", handleCommands, {drogon::Get, drogon::Post, drogon::Head});
+    app.registerHandler("/commandPresets", handleCommands, {drogon::Get, drogon::Post, drogon::Head});
+    app.registerHandlerViaRegex("/commandPresets/.*", handleCommands, {drogon::Get, drogon::Post, drogon::Head});
+
+    // GPIOManager (/gpio/*)
+    auto handleGpio = [](const HttpRequestPtr& req,
+                         std::function<void(const HttpResponsePtr&)>&& callback) {
+        HttpResponsePtr resp;
+        if (req->method() == drogon::Get || req->isHead())
+            resp = GPIOManager::INSTANCE.render_GET(req);
+        else if (req->method() == drogon::Post)
+            resp = GPIOManager::INSTANCE.render_POST(req);
+        else
+            resp = makeStringResponse("Method Not Allowed", 405);
+        callback(resp);
+    };
+    app.registerHandler("/gpio", handleGpio, {drogon::Get, drogon::Post, drogon::Head});
+    app.registerHandlerViaRegex("/gpio/.*", handleGpio, {drogon::Get, drogon::Post, drogon::Head});
+
+    // Player (/player/*)
+    auto handlePlayer = [](const HttpRequestPtr& req,
+                           std::function<void(const HttpResponsePtr&)>&& callback) {
+        HttpResponsePtr resp;
+        if (req->method() == drogon::Get || req->isHead())
+            resp = Player::INSTANCE.render_GET(req);
+        else if (req->method() == drogon::Post)
+            resp = Player::INSTANCE.render_POST(req);
+        else if (req->method() == drogon::Put)
+            resp = Player::INSTANCE.render_PUT(req);
+        else
+            resp = makeStringResponse("Method Not Allowed", 405);
+        callback(resp);
+    };
+    app.registerHandler("/player", handlePlayer, {drogon::Get, drogon::Post, drogon::Put, drogon::Head});
+    app.registerHandlerViaRegex("/player/.*", handlePlayer, {drogon::Get, drogon::Post, drogon::Put, drogon::Head});
+
+    // Let plugins register their own routes
+    PluginManager::INSTANCE.registerApis();
+
+    // Configure and start drogon in a separate thread (since app().run() blocks)
+    app.addListener(FPP_BIND_ADDRESS, FPP_HTTP_PORT);
+    app.setThreadNum(10);
+    app.disableSession();
+
+    // Replace drogon's default SIGINT and SIGTERM handlers. Drogon's defaults
+    // only stop drogon's own threads, leaving fppd's main loop spinning.
+    // Drogon calls app().quit() itself before invoking these callbacks, so
+    // drogon is already stopping by the time the main loop sees
+    // runMainFPPDLoop == 0 and begins FPP's normal shutdown sequence.
+    auto fppShutdown = []() { runMainFPPDLoop = 0; };
+    app.setIntSignalHandler(fppShutdown);
+    app.setTermSignalHandler(fppShutdown);
+
+    m_serverThread = new std::thread([]() {
+        drogon::app().run();
+    });
+    // Detach so that if exit() is called unexpectedly (e.g., from e131bridge
+    // socket failures), the std::thread destructor won't call std::terminate()
+    m_serverThread->detach();
+}
+
+/*
+ *
+ */
+void LogRequest(const HttpRequestPtr& req) {
+    LogDebug(VB_HTTP, "API Req: %s%s\n", req->path().c_str(),
+             req->query().c_str());
+}
+
+/*
+ *
+ */
+void LogResponse(const HttpRequestPtr& req, int responseCode, const std::string& content) {
+    if (WillLog(LOG_EXCESSIVE, VB_HTTP)) {
+        LogExcess(VB_HTTP, "API Res: %s%s %d %s\n",
+                  req->path().c_str(),
+                  req->query().c_str(),
+                  responseCode,
+                  content.c_str());
+    }
+}
+
+PlayerResource::PlayerResource() {
+#ifdef PLATFORM_PI
+#define DEVICE_FILE_NAME "/dev/vcio"
+#define MAJOR_NUM 100
+#define IOCTL_MBOX_PROPERTY _IOWR(MAJOR_NUM, 0, char*)
+#define MAX_STRING 1024
+#define GET_GENCMD_RESULT 0x00030080
+    piPowerFile = open(DEVICE_FILE_NAME, 0);
+#else
+    piPowerFile = -1;
+#endif
+}
+PlayerResource::~PlayerResource() {
+    if (piPowerFile > 0) {
+        close(piPowerFile);
+    }
+}
+
+/*
+ *
+ */
+HttpResponsePtr PlayerResource::render_GET(const HttpRequestPtr& req) {
+    LogRequest(req);
+
+    Json::Value result;
+    std::string resultStr = "";
+    std::string url(req->path());
+
+    if (!replaceStart(url, "/fppd/", ""))
+        replaceStart(url, "/fppd", "");
+
+    LogDebug(VB_HTTP, "URL: %s %s\n", url.c_str(), req->query().c_str());
+
+    // Keep IF statement in alphabetical order
+    if (url == "effects") {
+        GetRunningEffects(result);
+    } else if (url == "log") {
+        GetLogSettings(result);
+    } else if (url == "status") {
+        GetCurrentStatus(result);
+    } else if (url == "warnings") {
+        result = Json::Value(Json::ValueType::arrayValue);
+        for (auto& warn : WarningHolder::GetWarnings()) {
+            result.append(warn.message());
+        }
+    } else if (url == "warnings_full") {
+        result = Json::Value(Json::ValueType::arrayValue);
+        for (auto& warn : WarningHolder::GetWarnings()) {
+            result.append(warn);
+        }
+    } else if (url == "e131stats") {
+        GetE131BytesReceived(result);
+    } else if (url == "multiSyncSystems") {
+        bool localOnly = false;
+
+        if (getRequestArg(req, "localOnly") == "1")
+            localOnly = true;
+
+        GetMultiSyncSystems(result, localOnly);
+    } else if (url == "multiSyncStats") {
+        bool reset = false;
+
+        if (getRequestArg(req, "reset") == "1")
+            reset = true;
+
+        GetMultiSyncStats(result, reset);
+    } else if (url == "playlists") {
+        GetCurrentPlaylists(result);
+    } else if (url == "playlist/filetime") {
+        GetPlaylistFileTime(result);
+    } else if (url == "playlist/config") {
+        GetPlaylistConfig(result);
+    } else if (url == "schedule") {
+        result["schedule"] = scheduler->GetSchedule();
+        SetOKResult(result, "");
+    } else if (url == "version") {
+        result["version"] = getFPPVersion();
+        result["majorVersion"] = getFPPMajorVersion();
+        result["minorVersion"] = getFPPMinorVersion();
+        result["branch"] = getFPPBranch();
+        result["fppdAPI"] = FPPD_API_VERSION;
+
+        SetOKResult(result, "");
+    } else if (url == "volume") {
+        if (getRequestArg(req, "set") != "") {
+            int i = std::atoi(getRequestArg(req, "set").c_str());
+            setVolume(i);
+        }
+        if (getRequestArg(req, "simple") == "true") {
+            std::string v = std::to_string(getVolume());
+            return makeStringResponse(v, 200, "text/plain");
+        }
+        result["volume"] = getVolume();
+        SetOKResult(result, "");
+    } else if (url == "sequence") {
+        LogDebug(VB_HTTP, "API - Getting list of running sequences\n");
+    } else if (url == "mqtt/cache") {
+        LogDebug(VB_HTTP, "API - Getting MQTT Cached data\n");
+        if (mqtt) {
+            result["respCode"] = 200;
+            result["Status"] = "OK";
+            mqtt->dumpMessageCache(result);
+        } else {
+            result["Status"] = "ERROR";
+            result["respCode"] = 400;
+            result["Message"] = "Mqtt not Initialized";
+        }
+    } else {
+        LogErr(VB_HTTP, "API - Error unknown GET request: %s\n", url.c_str());
+
+        result["Status"] = "ERROR";
+        result["respCode"] = 404;
+        result["Message"] = std::string("endpoint fppd/") + url + " does not exist";
+    }
+
+    int responseCode = 200;
+    if (resultStr.empty() && !result.isArray()) {
+        if (result.empty()) {
+            result["Status"] = "ERROR";
+            result["respCode"] = 400;
+            result["Message"] = "GET endpoint helper did not set result JSON";
+        } else if (result.isMember("respCode")) {
+            responseCode = result["respCode"].asInt();
+        }
+    }
+    if (resultStr.empty()) {
+        resultStr = SaveJsonToString(result);
+    }
+    LogResponse(req, responseCode, resultStr);
+
+    return makeStringResponse(resultStr, responseCode, "application/json");
+}
+
+/*
+ *
+ */
+HttpResponsePtr PlayerResource::render_POST(const HttpRequestPtr& req) {
+    LogRequest(req);
+
+    Json::Value data;
+    Json::Value result;
+    std::string url(req->path());
+
+    if (!replaceStart(url, "/fppd/", ""))
+        replaceStart(url, "/fppd", "");
+
+    LogDebug(VB_HTTP, "POST URL: %s %s\n", url.c_str(), req->query().c_str());
+
+    if (getRequestContent(req) != "") {
+        if (!LoadJsonFromString(getRequestContent(req), data)) {
+            LogErr(VB_CHANNELOUT, "Error parsing POST content\n");
+            return makeStringResponse("Error parsing POST content", 400);
+        }
+    }
+
+    // Keep IF statement in alphabetical order
+    if (replaceStart(url, "effects/")) {
+        PostEffects(url, data, result);
+    } else if (replaceStart(url, "falcon/hardware")) {
+        PostFalconHardware(result);
+    } else if (replaceStart(url, "gpio/ext")) {
+        PostGPIOExt(data, result);
+    } else if (replaceStart(url, "log/level/")) {
+        SetLogLevelComplex(url);
+        SetOKResult(result, "Log Level Updated");
+    } else if (url == "outputs") {
+        PostOutputs(data, result);
+    } else if (url == "outputs/remap") {
+        PostOutputsRemap(data, result);
+    } else if (replaceStart(url, "playlists/")) {
+        if (url == "stop") {
+            // Stop all running playlists
+            LogDebug(VB_HTTP, "API - Stopping all running playlists w/ content '%s'\n", getRequestContent(req).c_str());
+        } else if (endsWith(url, "/start")) {
+            // Start a playlist
+            replaceEnd(url, "/start", "");
+            LogDebug(VB_HTTP, "API - Starting playlist '%s' w/ content '%s'\n", url.c_str(), getRequestContent(req).c_str());
+        } else if (endsWith(url, "/nextItem")) {
+            replaceEnd(url, "/nextItem", "");
+            LogDebug(VB_HTTP, "API - Skipping to next entry in playlist '%s'\n", url.c_str());
+        } else if (endsWith(url, "/restartItem")) {
+            replaceEnd(url, "/restartItem", "");
+            LogDebug(VB_HTTP, "API - Restarting current item in playlist '%s'\n", url.c_str());
+        } else if (endsWith(url, "/prevItem")) {
+            replaceEnd(url, "/prevItem", "");
+            LogDebug(VB_HTTP, "API - Skipping to prev entry in playlist '%s'\n", url.c_str());
+        } else if (url.find("/section/") != std::string::npos) {
+            std::string playlistName = url.substr(0, url.find("/section/"));
+            std::string section = url.substr(url.rfind("/section/") + 6);
+            LogDebug(VB_HTTP, "API - Jumping to section '%s' in playlist '%s'\n", section.c_str(), url.c_str());
+        } else if (url.find("/item/") != std::string::npos) {
+            std::string playlistName = url.substr(0, url.find("/item/"));
+            int item = atoi(url.substr(url.rfind("/item/") + 6).c_str());
+            LogDebug(VB_HTTP, "API - Jumping to item %d in playlist '%s'\n", item, playlistName.c_str());
+        } else if (endsWith(url, "/stop")) {
+            replaceEnd(url, "/stop", "");
+            LogDebug(VB_HTTP, "API - Stopping playlist '%s' w/ content '%s'\n", url.c_str(), getRequestContent(req).c_str());
+        }
+    } else if (url == "schedule") {
+        PostSchedule(data, result);
+    } else if (url.find("volume/") == 0) {
+        int volume = atoi(url.substr(7).c_str());
+        setVolume(volume);
+        result["volume"] = volume;
+        SetOKResult(result, "Volume set");
+    } else if (url.find("sequences/") == 0) {
+        replaceStart(url, "sequences/", "");
+
+        if (endsWith(url, "/start")) {
+            replaceEnd(url, "/start", "");
+            LogDebug(VB_HTTP, "API - Starting sequence '%s'\n", url.c_str());
+        } else if (endsWith(url, "/stop")) {
+            replaceEnd(url, "/stop", "");
+            LogDebug(VB_HTTP, "API - Stopping sequence '%s'\n", url.c_str());
+        } else if (endsWith(url, "/pause")) {
+            replaceEnd(url, "/pause", "");
+            LogDebug(VB_HTTP, "API - (un)Pausing sequence '%s'\n", url.c_str());
+        } else if (endsWith(url, "/pause/0")) {
+            LogDebug(VB_HTTP, "API - UnPausing sequence '%s'\n", url.c_str());
+        } else if (endsWith(url, "/pause/1")) {
+            LogDebug(VB_HTTP, "API - Pausing sequence '%s'\n", url.c_str());
+        } else if (endsWith(url, "/step")) {
+            replaceEnd(url, "/step", "");
+            LogDebug(VB_HTTP, "API - Stepping sequence '%s' by 1 frame\n", url.c_str());
+        } else if (endsWith(url, "/back")) {
+            replaceEnd(url, "/back", "");
+            LogDebug(VB_HTTP, "API - Stepping sequence '%s' BACK by 1 frame\n", url.c_str());
+        } else if (url.find("/step/") != std::string::npos) {
+            std::string sequenceName = url.substr(0, url.find("/step/"));
+            int frames = atoi(url.substr(url.find("/step/") + 6).c_str());
+            LogDebug(VB_HTTP, "API - Stepping sequence '%s' by %d frame(s)\n", sequenceName.c_str(), frames);
+        } else if (url.find("/back/") != std::string::npos) {
+            std::string sequenceName = url.substr(0, url.find("/back/"));
+            int frames = atoi(url.substr(url.find("/back/") + 6).c_str());
+            LogDebug(VB_HTTP, "API - Stepping sequence '%s' BACK by %d frame(s)\n", sequenceName.c_str(), frames);
+        }
+    } else if (url == "settings/reload") {
+        LogDebug(VB_HTTP, "API - Reloading all settings\n");
+    } else if (replaceStart(url, "settings/reload/")) {
+        LogDebug(VB_HTTP, "API - Reloading setting: %s\n", url.c_str());
+    } else if (url == "restart") {
+        LogDebug(VB_HTTP, "API - Restarting fppd daemon\n");
+    } else if (url == "shutdown") {
+        SetOKResult(result, "Shutting down fppd");
+        ShutdownFPPD();
+    } else {
+        LogErr(VB_HTTP, "API - Error unknown POST request: %s\n", url.c_str());
+
+        result["Status"] = "ERROR";
+        result["respCode"] = 404;
+        result["Message"] = std::string("endpoint fppd/") + url + " does not exist";
+    }
+
+    if (!result.isMember("status")) {
+        result["Status"] = "ERROR";
+        result["respCode"] = 400;
+        result["Message"] = "POST endpoint helper did not set result JSON";
+    }
+
+    std::string resultStr = SaveJsonToString(result);
+    LogResponse(req, result["respCode"].asInt(), resultStr);
+
+    return makeStringResponse(resultStr.c_str(), result["respCode"].asInt(), "application/json");
+}
+
+/*
+ *
+ */
+HttpResponsePtr PlayerResource::render_DELETE(const HttpRequestPtr& req) {
+    LogRequest(req);
+
+    Json::Value result;
+    std::string url(req->path());
+
+    if (!replaceStart(url, "/fppd/", ""))
+        replaceStart(url, "/fppd", "");
+
+    LogDebug(VB_HTTP, "DELETE URL: %s %s\n", url.c_str(), req->query().c_str());
+
+    // Keep IF statement in alphabetical order
+    if (url == "e131stats") {
+        LogDebug(VB_HTTP, "Resetting E131 Statistics");
+        ResetBytesReceived();
+        SetOKResult(result, "Stats Cleared");
+    } else {
+        LogErr(VB_HTTP, "API - Error unknown DELETE request: %s\n", url.c_str());
+
+        result["Status"] = "ERROR";
+        result["respCode"] = 404;
+        result["Message"] = std::string("endpoint fppd/") + url + " does not exist";
+    }
+
+    if (!result.isMember("Status")) {
+        result["Status"] = "ERROR";
+        result["respCode"] = 400;
+        result["Message"] = "DELETE endpoint helper did not set result JSON";
+    }
+
+    std::string resultStr = SaveJsonToString(result);
+
+    LogResponse(req, result["respCode"].asInt(), resultStr);
+
+    return makeStringResponse(resultStr.c_str(), result["respCode"].asInt());
+}
+
+/*
+ *
+ */
+HttpResponsePtr PlayerResource::render_PUT(const HttpRequestPtr& req) {
+    LogRequest(req);
+
+    Json::Value result;
+    std::string url(req->path());
+
+    if (!replaceStart(url, "/fppd/", ""))
+        replaceStart(url, "/fppd", "");
+
+    LogDebug(VB_HTTP, "PUT URL: %s %s\n", url.c_str(), req->query().c_str());
+
+    // Keep IF statement in alphabetical order
+    if (replaceStart(url, "playlists/")) {
+        if (endsWith(url, "/settings")) {
+            replaceEnd(url, "/settings", "");
+
+            LogDebug(VB_HTTP, "API - Updating runtime settings for playlist '%s'\n", url.c_str());
+        }
+    } else {
+        LogErr(VB_HTTP, "API - Error unknown PUT request: %s\n", url.c_str());
+
+        result["Status"] = "ERROR";
+        result["respCode"] = 404;
+        result["Message"] = std::string("endpoint fppd/") + url + " does not exist";
+    }
+
+    if (!result.isMember("status")) {
+        result["Status"] = "ERROR";
+        result["respCode"] = 400;
+        result["Message"] = "PUT endpoint helper did not set result JSON";
+    }
+
+    std::string resultStr = SaveJsonToString(result);
+
+    LogResponse(req, result["respCode"].asInt(), resultStr);
+
+    return makeStringResponse(resultStr.c_str(), result["respCode"].asInt());
+}
+
+/*
+ *
+ */
+void PlayerResource::SetOKResult(Json::Value& result, const std::string& msg) {
+    result["Status"] = "OK";
+    result["respCode"] = 200;
+    result["Message"] = msg;
+}
+
+/*
+ *
+ */
+void PlayerResource::SetErrorResult(Json::Value& result, const int respCode, const std::string& msg) {
+    result["Status"] = "ERROR";
+    result["respCode"] = respCode;
+    result["Message"] = msg;
+}
+
+/*
+ *
+ */
+void PlayerResource::GetRunningEffects(Json::Value& result) {
+    LogDebug(VB_HTTP, "API - Getting list of running effects\n");
+    SetOKResult(result, "");
+    result["runningEffects"] = GetRunningEffectsJson();
+}
+
+/*
+ *
+ */
+void PlayerResource::GetLogSettings(Json::Value& result) {
+    SetOKResult(result, "");
+    Json::Value log;
+    std::vector<FPPLoggerInstance*> allLoggers = FPPLogger::INSTANCE.allInstances();
+    std::vector<FPPLoggerInstance*>::iterator it;
+
+    for (it = allLoggers.begin(); it != allLoggers.end(); it++) {
+        FPPLoggerInstance* ptr = *it;
+        log[ptr->name] = LogLevelToString(ptr->level);
+    }
+
+    result["log"] = log;
+}
+
+/*
+ *
+ */
+void PlayerResource::GetCurrentStatus(Json::Value& result) {
+    LogDebug(VB_HTTP, "API - Getting fppd status\n");
+    GetCurrentFPPDStatus(result);
+}
+
+/*
+ *
+ */
+void PlayerResource::GetCurrentPlaylists(Json::Value& result) {
+    LogDebug(VB_HTTP, "API - Getting current playlist\n");
+
+    Json::Value names(Json::arrayValue);
+
+    if (Player::INSTANCE.IsPlaying())
+        names.append(Player::INSTANCE.GetPlaylistName());
+
+    result["playlists"] = names;
+
+    SetOKResult(result, "");
+}
+
+/*
+ *
+ */
+void PlayerResource::GetE131BytesReceived(Json::Value& result) {
+    result = GetE131UniverseBytesReceived(); // e131bridge.cpp
+
+    if (result.isMember("universes"))
+        SetOKResult(result, "");
+    else
+        SetErrorResult(result, 400, "GetE131UniverseBytesReceived() did not return any universes.");
+}
+
+/*
+ *
+ */
+void PlayerResource::GetMultiSyncSystems(Json::Value& result, bool localOnly) {
+    result = multiSync->GetSystems(localOnly);
+
+    if (result.isMember("systems"))
+        SetOKResult(result, "");
+    else
+        SetErrorResult(result, 400, "MultiSync did not return any systems.");
+}
+
+void PlayerResource::GetMultiSyncStats(Json::Value& result, bool reset) {
+    if (reset)
+        multiSync->ResetSyncStats();
+
+    result = multiSync->GetSyncStats();
+
+    if (result.isMember("systems"))
+        SetOKResult(result, "");
+    else
+        SetErrorResult(result, 400, "MultiSync did not return any systems.");
+}
+
+/*
+ *
+ */
+void PlayerResource::GetPlaylistFileTime(Json::Value& result) {
+    if (Player::INSTANCE.IsPlaying()) {
+        uint64_t fileTime = Player::INSTANCE.GetFileTime();
+
+        result["fileTime"] = (Json::UInt64)fileTime;
+    } else {
+        result["fileTime"] = 0;
+    }
+
+    SetOKResult(result, "");
+}
+
+/*
+ *
+ */
+void PlayerResource::GetPlaylistConfig(Json::Value& result) {
+    if (Player::INSTANCE.IsPlaying())
+        result = Player::INSTANCE.GetConfig();
+
+    SetOKResult(result, "");
+}
+
+/*
+ *
+ */
+void PlayerResource::PostEffects(const std::string& effectName, const Json::Value& data, Json::Value& result) {
+    if (!data.isMember("command")) {
+        SetErrorResult(result, 400, "'command' field not specified");
+        return;
+    }
+
+    std::string command = data["command"].asString();
+
+    LogDebug(VB_HTTP, "API - PostEffect(%s) cmd: %s\n", effectName.c_str(), command.c_str());
+
+    SetOKResult(result, "PostEffect result would go here");
+}
+
+/*
+ *
+ */
+void PlayerResource::PostFalconHardware(Json::Value& result) {
+    LogDebug(VB_HTTP, "API - Reloading hardware config\n");
+
+    SetOKResult(result, "PostFalconHardware result would go here");
+}
+
+/*
+ *
+ */
+void PlayerResource::PostGPIOExt(const Json::Value& data, Json::Value& result) {
+    if (!data.isMember("config")) {
+        SetErrorResult(result, 400, "'config' field not specified");
+        return;
+    }
+
+    LogDebug(VB_HTTP, "API - Doing something with gpio\n");
+}
+
+/*
+ *
+ */
+void PlayerResource::PostOutputs(const Json::Value& data, Json::Value& result) {
+    if (!data.isMember("command")) {
+        SetErrorResult(result, 400, "'command' field not specified");
+        return;
+    }
+
+    if (data["command"].asString() == "enable") {
+        EnableChannelOutput();
+        SetOKResult(result, "channel output enabled");
+    } else if (data["command"].asString() == "disable") {
+        DisableChannelOutput();
+        SetOKResult(result, "channel output disabled");
+    }
+}
+
+/*
+ *
+ */
+void PlayerResource::PostOutputsRemap(const Json::Value& data, Json::Value& result) {
+    if (!data.isMember("command")) {
+        SetErrorResult(result, 400, "'command' field not specified");
+        return;
+    }
+
+    if (data["command"].asString() == "reload") {
+        // FIXME, need to fix this function to lock the remap array
+        // LoadChannelRemapData();
+        SetOKResult(result, "channel remaps reloaded");
+    }
+}
+
+/*
+ *
+ */
+void PlayerResource::PostSchedule(const Json::Value data, Json::Value& result) {
+    if (!data.isMember("command")) {
+        SetErrorResult(result, 400, "'command' field not specified");
+        return;
+    }
+
+    if (data["command"].asString() == "reload") {
+        scheduler->ReloadScheduleFile();
+
+        SetOKResult(result, "Schedule reload triggered");
+    }
+}
+
+void PlayerResource::periodicWork() {
+    if (piPowerFile > 0) {
+#ifdef PLATFORM_PI
+        int i = 0;
+        int32_t p[(MAX_STRING >> 2) + 7];
+        p[i++] = 0;          // size
+        p[i++] = 0x00000000; // process request
+
+        p[i++] = GET_GENCMD_RESULT; // (the tag id)
+        p[i++] = MAX_STRING;        // buffer_len
+        p[i++] = 0;                 // request_len (set to response length)
+        p[i++] = 0;                 // error repsonse
+
+        memcpy(p + i, "get_throttled", strlen("get_throttled") + 1);
+        i += MAX_STRING >> 2;
+        p[i++] = 0x00000000;  // end tag
+        p[0] = i * sizeof *p; // actual size
+
+        int ret_val = ioctl(piPowerFile, IOCTL_MBOX_PROPERTY, p);
+        std::string s = (char*)&p[6];
+        if (s.starts_with("throttled=0x")) {
+            s = s.substr(12);
+            uint32_t res = std::stol(s, nullptr, 16);
+            piPowerBad = res & 0x1;
+            if (piPowerBad) {
+                piPowerWarningCount++;
+                if (piPowerWarningCount > 5 && !piPowerWarningAdded) {
+                    WarningHolder::AddWarning("Raspberry Pi Voltage Too Low");
+                    piPowerWarningAdded = true;
+                }
+            } else {
+                piPowerWarningCount = 0;
+            }
+        }
+#endif
+    }
+}
+
+void APIServer::periodicWork() {
+    if (m_pr) {
+        m_pr->periodicWork();
+    }
+}

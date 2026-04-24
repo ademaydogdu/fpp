@@ -1,0 +1,111 @@
+{
+    "WarningGroups": {
+        "Network_Warnings": {
+            "fa-icon": "network-wired"
+        },
+        "Disk_Warnings": {
+            "fa-icon": "floppy-disk"
+        },
+        "Output_Warnings": {
+            "fa-icon": "up-right-from-square"
+        },
+        "Device_Warnings": {
+            "fa-icon": "microchip"
+        },
+        "Log_Warnings": {
+            "fa-icon": "pencil"
+        },
+        "FPPD_Warnings": {
+            "fa-icon": "feather-alt"
+        },
+        "Plugin_Warnings": {
+            "fa-icon": "puzzle-piece"
+        }
+    },
+    "Warnings": [
+        {
+            "id": 1,
+            "Title": "FPPD Has Crashed.",
+            "HelpTxt": "",
+            "HelpPageType": "md",
+            "WarningGroup": "FPPD_Warnings"
+        },
+        {
+            "id": 2,
+            "Title": "Log Level Set to Excessive.",
+            "HelpTxt": "",
+            "HelpPageType": "md",
+            "WarningGroup": "Log_Warnings"
+        },
+        {
+            "id": 3,
+            "Title": "Log Level Set to Debug.",
+            "HelpTxt": "",
+            "HelpPageType": "md",
+            "WarningGroup": "Log_Warnings"
+        },
+        {
+            "id": 4,
+            "Title": "MQTT Disconnected.",
+            "HelpTxt": "",
+            "HelpPageType": "",
+            "WarningGroup": "Network_Warnings"
+        },
+        {
+            "id": 5,
+            "Title": "Could not load plugin.",
+            "HelpTxt": "",
+            "HelpPageType": "md",
+            "WarningGroup": "Plugin_Warnings"
+        },
+        {
+            "id": 6,
+            "Title": "Sending data to myself",
+            "HelpTxt": "",
+            "HelpPageType": "md",
+            "WarningGroup": "Output_Warnings"
+        },
+        {
+            "id": 7,
+            "Title": "Colorlight Link",
+            "HelpTxt": "",
+            "HelpPageType": "md",
+            "WarningGroup": "Output_Warnings"
+        },
+        {
+            "id": 8,
+            "Title": "Colorlight Speed",
+            "HelpTxt": "",
+            "HelpPageType": "md",
+            "WarningGroup": "Output_Warnings"
+        },
+        {
+            "id": 9,
+            "Title": "Colorlight Version",
+            "HelpTxt": "",
+            "HelpPageType": "md",
+            "WarningGroup": "Output_Warnings"
+        },
+        {
+            "id": 10,
+            "Title": "Dummy Audio",
+            "HelpTxt": "",
+            "HelpPageType": "md",
+            "WarningGroup": "Device_Warnings"
+        },
+        {
+            "id": 11,
+            "Title": "Received bridging data while sequence is running",
+            "HelpTxt": "",
+            "HelpPageType": "md",
+            "WarningGroup": "Network_Warnings"
+        },
+        {
+            "id": 12,
+            "Title": "Boot Delay Active",
+            "HelpTxt": "Boot delay is in progress. FPPD will start automatically when the configured delay completes or valid system time is received.",
+            "HelpPageType": "",
+            "WarningGroup": "FPPD_Warnings"
+        }
+    ]
+}

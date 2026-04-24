@@ -1,0 +1,45 @@
+ifeq '$(ARCH)' 'Raspberry Pi'
+CFLAGS += \
+	-DPLATFORM_PI
+
+# PLATFORM_PI is set on both 32- and 64-bit Pi builds; PLATFORM_PI64 is set
+# only when the compiler itself targets aarch64. Must be in the makefile
+# (not only in fpp-pch.h) because many plugins don't include the PCH but
+# inherit CFLAGS from here.
+#
+# IMPORTANT: detect via `$(CXX) -dumpmachine`, NOT `uname -m`. On a Pi4/Pi5
+# running 32-bit Raspberry Pi OS the default config.txt boots a 64-bit kernel
+# -- `uname -m` then returns "aarch64" even though the compiler, userspace,
+# and produced binary are all armhf. -dumpmachine reflects the compiler's
+# actual target triple, which is what we care about.
+ifneq ($(findstring aarch64,$(shell $(CXX) -dumpmachine 2>/dev/null)),)
+CFLAGS += -DPLATFORM_PI64
+endif
+
+SUBMODULES += \
+	external/RF24 \
+	external/rpi-rgb-led-matrix \
+	external/rpi_ws281x \
+	external/spixels
+
+OBJECTS_GPIO_ADDITIONS+=
+LIBS_GPIO_ADDITIONS+=-lgpiod -lgpiodcxx
+
+
+OBJECTS_fppoled += util/SPIUtils.o
+
+BUILD_FPPOLED=1
+BUILD_FPPCAPEDETECT=1
+BUILD_FPPRTC=1
+BUILD_FPPINIT=1
+
+LDFLAGS+=-lrt -lpthread
+SHLIB_EXT=so
+
+LIBS_GPIO_EXE_ADDITIONS+=$(LIBS_GPIO_ADDITIONS) -lfpp-pi-gpio
+DEPENDENCIES_GPIO_ADDITIONS+=libfpp-pi-gpio.$(SHLIB_EXT)
+
+LIBS_fpp_so_EXTRA += -L. -lfpp_capeutils
+DEPS_fpp_so += libfpp_capeutils.$(SHLIB_EXT)
+
+endif

@@ -1,0 +1,13 @@
+[Match]
+Type=ether
+
+[Link]
+RequiredForOnline=no
+
+[Network]
+DHCP=ipv4
+LinkLocalAddressing=yes
+
+[DHCPv4]
+ClientIdentifier=mac
+UseDomains=true

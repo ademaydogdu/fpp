@@ -1,0 +1,67 @@
+FPP Raspberry Pi Image Build
+=============================
+
+The Raspberry Pi image builder produces flashable .img.zip files for both
+32-bit (armhf / "Pi") and 64-bit (arm64 / "Pi64") Raspbian Trixie Lite.
+
+See SD/README.md for host requirements (qemu binfmt setup, build packages)
+and the full common-flag reference.
+
+Quick start
+-----------
+
+64-bit (Pi3/4/5/Zero 2 -- recommended for new builds):
+
+    sudo ./SD/build-image-pi.sh --arch arm64 --version 10.0-dev --use-local-src
+
+32-bit (compatible with every Pi model including Pi 1 / Zero):
+
+    sudo ./SD/build-image-pi.sh --arch armhf --version 10.0-dev --use-local-src
+
+Output:
+    output/FPP-v10.0-dev-Pi64.img.zip    (or -Pi.img.zip for armhf)
+    output/Pi64-10.0-dev_2026-04.fppos   (or Pi-... for armhf)
+
+Pi-specific flags
+-----------------
+
+  --arch {armhf|arm64}         Target architecture. Default: armhf.
+                               armhf -> FPP-vX-Pi.img.zip
+                               arm64 -> FPP-vX-Pi64.img.zip
+
+  --skip-kernel-update         Skip rpi-update of the kernel. The base image's
+                               stock kernel will be used. Useful for fast
+                               iteration; do NOT use for release builds --
+                               FPP10 requires kernel 6.18+.
+
+What the script does
+--------------------
+
+1. Downloads (and caches) the latest Raspbian Trixie Lite base image for the
+   chosen architecture from downloads.raspberrypi.com.
+2. Loop-mounts it, grows partition 2 to fill the target image size, and
+   resize2fs's the rootfs.
+3. Disables Raspbian's first-boot mechanism in cmdline.txt (FPP creates the
+   fpp user itself; first-boot would prompt the user instead).
+4. Pre-stages a fresh rpi-update from upstream (the in-chroot self-update
+   over qemu-arm hits TLS issues), then resolves the firmware branch ->
+   commit SHA on the host.
+5. Bind-mounts dev/proc/sys, fresh tmpfs at /run, copies qemu-user-static
+   into the image, then chroots and runs:
+     - apt-get update + upgrade
+     - rpi-update <SHA> with PRUNE_MODULES=1 WANT_PI5=1 SKIP_BACKUP=1
+       SKIP_BOOTLOADER=1 SKIP_VCLIBS=1 SKIP_SDK=1
+     - SD/FPP_Install.sh --img --yes --branch ${FPPBRANCH}
+     - Old kernel cleanup (modules + headers + 16K-page kernel image)
+     - apt clean, log/key/machine-id reset, etc.
+6. Touches /boot/firmware/fpp_expand_rootfs (FPP first-boot expand marker).
+7. Drops the chroot bind mounts, mksquashfs's the rootfs into a .fppos.
+8. zerofree's the rootfs, detaches the loop, zips the .img, moves to output/.
+
+Manual workflow (legacy)
+------------------------
+
+The hand-driven workflow that this script automates is preserved in git
+history: see commits prior to the introduction of build-image-pi.sh, or
+inspect the build-image-pi.sh script itself -- each phase comment quotes
+the original README step it replaces.

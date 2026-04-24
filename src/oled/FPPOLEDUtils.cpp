@@ -1,0 +1,430 @@
+#include "fpp-pch.h"
+
+#include <linux/wireless.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <gpiod.h>
+#include <poll.h>
+#include <unistd.h>
+
+#include "I2C.h"
+
+#include "FPPOLEDUtils.h"
+#include "../common.h"
+#include "../util/BBBUtils.h"
+
+#include "FPPStatusOLEDPage.h"
+#include "OLEDPages.h"
+
+// shared memory area so other processes can see if the display is on
+// as well as let fppoled know to force it off (if the pins need to be
+// reconfigured so I2C no longer will work)
+
+struct DisplayStatus {
+    unsigned int i2cBus;
+    volatile unsigned int displayOn;
+    volatile unsigned int forceOff;
+};
+static DisplayStatus* currentStatus;
+static std::string controlPin;
+
+extern I2C_DeviceT I2C_DEV_2;
+
+FPPOLEDUtils::FPPOLEDUtils(int ledType) :
+    _ledType(ledType) {
+    int smfd = shm_open("fppoled", O_CREAT | O_RDWR, 0);
+    ftruncate(smfd, 1024);
+    currentStatus = (DisplayStatus*)mmap(0, 1024, PROT_WRITE | PROT_READ, MAP_SHARED, smfd, 0);
+    close(smfd);
+    int i2cb = OLEDPage::GetI2CBus();
+    currentStatus->i2cBus = i2cb;
+    currentStatus->displayOn = true;
+    currentStatus->forceOff = false;
+    statusPage = nullptr;
+}
+FPPOLEDUtils::~FPPOLEDUtils() {
+    cleanup();
+    delete statusPage;
+}
+void FPPOLEDUtils::cleanup() {
+    for (auto& a : actions) {
+        delete a;
+    }
+    actions.clear();
+}
+
+static const std::string EMPTY_STRING = "";
+
+FPPOLEDUtils::InputAction::~InputAction() {
+    for (auto& a : actions) {
+        delete a;
+    }
+    actions.clear();
+}
+
+bool FPPOLEDUtils::InputAction::Action::checkAction(int i, long long ntimeus) {
+    if (gpiodPin) {
+        i = gpiodPin->getValue();
+    }
+    if (i <= actionValueMax && i >= actionValueMin && (ntimeus > nextActionTime)) {
+        // at least 10ms since last action.  Should cover any debounce time
+        nextActionTime = ntimeus + minActionInterval;
+        return true;
+    }
+    return false;
+}
+const std::string& FPPOLEDUtils::InputAction::checkAction(int i, long long ntimeus) {
+    for (auto& a : actions) {
+        if (a->checkAction(i, ntimeus)) {
+            return a->action;
+        }
+    }
+    return EMPTY_STRING;
+}
+
+bool FPPOLEDUtils::setupControlPin(const std::string& file) {
+    if (FileExists(file)) {
+        Json::Value root;
+        if (LoadJsonFromFile(file, root)) {
+            if (root.isMember("controls") && root["controls"].isMember("I2CEnable")) {
+                controlPin = root["controls"]["I2CEnable"].asString();
+                printf("Using control pin %s\n", controlPin.c_str());
+
+                const PinCapabilities& pin = PinCapabilities::getPinByName(controlPin);
+                pin.configPin("gpio", true);
+                pin.setValue(1);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+FPPOLEDUtils::InputAction* FPPOLEDUtils::configureGPIOPin(const std::string& pinName,
+                                                          const std::string& mode,
+                                                          const std::string& edge,
+                                                          const std::string& name) {
+    const PinCapabilities& pin = PinCapabilities::getPinByName(pinName);
+
+    std::string nameDesc = "FPPOLED";
+    if (!name.empty()) {
+        nameDesc += "-" + name;
+    }
+
+    pin.configPin(mode, false, nameDesc);
+
+    InputAction* action = new InputAction();
+    action->pin = pinName;
+    action->mode = mode;
+    action->gpiodPin = pin.ptr();
+
+    bool rising = true;
+    bool falling = true;
+    if (edge == "falling") {
+        rising = false;
+    } else if (edge == "rising") {
+        falling = false;
+    }
+    action->file = pin.requestEventFile(rising, falling);
+    return action;
+}
+void FPPOLEDUtils::setInputFlag(const std::string& action) {
+    if (action == "Up") {
+        inputFlags |= 0x01;
+    } else if (action == "Down") {
+        inputFlags |= 0x02;
+    } else if (action == "Back") {
+        inputFlags |= 0x04;
+    } else if (action == "Enter") {
+        inputFlags |= 0x08;
+    } else if (action == "Test") {
+        inputFlags |= 0x10;
+    } else if (action == "Test/Down") {
+        inputFlags |= 0x10;
+        inputFlags |= 0x02;
+    }
+}
+
+bool FPPOLEDUtils::parseInputActionFromGPIO(const std::string& file) {
+    char vbuffer[256];
+    bool needsPolling = false;
+    if (FileExists(file)) {
+        Json::Value root;
+        if (LoadJsonFromFile(file, root)) {
+            for (int x = 0; x < root.size(); x++) {
+                if (!root[x]["enabled"].asBool()) {
+                    continue;
+                }
+                std::string edge = "";
+                std::string actionValue = "";
+                std::string mode = root[x]["mode"].asString();
+                if (mode == "") {
+                    mode = "gpio";
+                }
+                std::string pinName = root[x]["pin"].asString();
+                std::string fallingAction = "";
+                std::string risingAction = "";
+                if (root[x].isMember("falling") && root[x]["falling"]["command"].asString() == "OLED Navigation") {
+                    edge = "falling";
+                    fallingAction = root[x]["falling"]["args"][0].asString();
+                    setInputFlag(fallingAction);
+                }
+                if (root[x].isMember("rising") && root[x]["rising"]["command"].asString() == "OLED Navigation") {
+                    if (edge == "falling") {
+                        edge = "both";
+                    } else {
+                        edge = "rising";
+                    }
+                    risingAction = root[x]["rising"]["args"][0].asString();
+                    setInputFlag(risingAction);
+                }
+                if (edge != "") {
+                    InputAction* action = configureGPIOPin(pinName, mode, edge, risingAction.empty() ? fallingAction : risingAction);
+                    if (risingAction != "") {
+                        printf("Configuring pin %s as input of type %s   (mode: %s,  file: %d)\n", action->pin.c_str(), risingAction.c_str(), action->mode.c_str(), action->file);
+                        action->actions.push_back(new FPPOLEDUtils::InputAction::Action(risingAction, 1, 1, 100000, action->file == -1 ? action->gpiodPin : nullptr));
+                    }
+                    if (fallingAction != "") {
+                        printf("Configuring pin %s as input of type %s   (mode: %s,  file: %d)\n", action->pin.c_str(), fallingAction.c_str(), action->mode.c_str(), action->file);
+                        action->actions.push_back(new FPPOLEDUtils::InputAction::Action(fallingAction, 0, 0, 100000, action->file == -1 ? action->gpiodPin : nullptr));
+                    }
+                    actions.push_back(action);
+                    if (action->file == -1) {
+                        needsPolling = true;
+                    }
+                }
+            }
+        }
+    }
+    return needsPolling;
+}
+
+bool FPPOLEDUtils::parseInputActions(const std::string& file) {
+    char vbuffer[256];
+    bool needsPolling = false;
+    if (FileExists(file)) {
+        Json::Value root;
+        if (LoadJsonFromFile(file, root)) {
+            for (int x = 0; x < root["inputs"].size(); x++) {
+                InputAction* action = new InputAction();
+                std::string pin = root["inputs"][x]["pin"].asString();
+                for (auto& a : actions) {
+                    if (a->pin == pin && action) {
+                        delete action;
+                        action = nullptr;
+                        printf("Skipping %s.  Already configured for actions: ", pin.c_str());
+                        for (auto aa : a->actions) {
+                            printf("%s ", aa->action.c_str());
+                        }
+                        printf("\n");
+                    }
+                }
+                if (action == nullptr) {
+                    continue;
+                }
+                action->pin = pin;
+                action->mode = root["inputs"][x]["mode"].asString();
+                if (action->mode.find("gpio") != std::string::npos) {
+                    std::string edge = root["inputs"][x]["edge"].asString();
+                    std::string type = root["inputs"][x]["type"].asString();
+                    int actionValue = (edge == "falling" ? 0 : 1);
+                    const PinCapabilities& pin = PinCapabilities::getPinByName(action->pin);
+
+                    action->gpiodPin = pin.ptr();
+                    std::string nameDesc = type;
+                    if (type == "gpiod") {
+                        nameDesc = "Interrupt";
+                    }
+
+                    pin.configPin(action->mode, false, nameDesc);
+                    action->file = pin.requestEventFile(edge != "falling", edge == "falling");
+
+                    if (type == "gpiod") {
+                        // this is the mode for various gpio extenders like the pca9675 chip that
+                        // use a single interrupt line (configured above) for all the buttons.
+                        // The above will trigger an interrupt after which we will need to
+                        // use libgpiod to get the value of each button to figure out
+                        // which triggered the action.  Thus, there are multiple actions
+
+                        std::string label = root["inputs"][x]["chip"].asString();
+                        for (int a = 0; a < root["inputs"][x]["actions"].size(); a++) {
+                            std::string buttonaction = root["inputs"][x]["actions"][a]["action"].asString();
+                            int gpioline = root["inputs"][x]["actions"][a]["line"].asInt();
+                            std::string pinName = label + "-" + std::to_string(gpioline);
+                            auto& pinCap = PinCapabilities::getPinByName(pinName);
+
+                            if (pinCap.ptr()) {
+                                pinCap.configPin("gpio", false, buttonaction);
+
+                                action->actions.push_back(new FPPOLEDUtils::InputAction::Action(buttonaction, 0, 0, 100000, pinCap.ptr()));
+                            }
+                        }
+                    } else if (action->file == -1) {
+                        needsPolling = true;
+                        action->actions.push_back(new FPPOLEDUtils::InputAction::Action(type, actionValue, actionValue, 100000, pin.ptr()));
+                    } else {
+                        printf("Configuring pin %s as input of type %s   (mode: %s)\n", action->pin.c_str(), type.c_str(), action->mode.c_str());
+                        action->actions.push_back(new FPPOLEDUtils::InputAction::Action(type, actionValue, actionValue, 100000));
+                        setInputFlag(type);
+                    }
+                    actions.push_back(action);
+                } else if (action->mode == "ain") {
+                    char path[256];
+                    snprintf(path, sizeof(path), "/sys/bus/iio/devices/iio:device0/in_voltage%d_raw", root["inputs"][x]["input"].asInt());
+                    if (FileExists(path)) {
+                        action->file = open(path, O_RDONLY);
+                        for (int a = 0; a < root["inputs"][x]["actions"].size(); a++) {
+                            std::string buttonaction = root["inputs"][x]["actions"][a]["action"].asString();
+                            int minValue = root["inputs"][x]["actions"][a]["minValue"].asInt();
+                            int maxValue = root["inputs"][x]["actions"][a]["maxValue"].asInt();
+                            printf("Configuring AIN input of type %s  with range %d-%d\n", buttonaction.c_str(), minValue, maxValue);
+                            action->actions.push_back(new FPPOLEDUtils::InputAction::Action(buttonaction, minValue, maxValue, 250000));
+                            setInputFlag(buttonaction);
+                        }
+
+                        actions.push_back(action);
+                        needsPolling = true;
+                    }
+                }
+            }
+        }
+    }
+    fflush(stdout);
+    return needsPolling;
+}
+
+void FPPOLEDUtils::run() {
+    char vbuffer[256];
+    setupControlPin("/home/fpp/media/tmp/cape-info.json");
+    bool needsPolling = parseInputActionFromGPIO("/home/fpp/media/config/gpio.json");
+    needsPolling |= parseInputActions("/home/fpp/media/tmp/cape-inputs.json");
+
+    std::vector<struct pollfd> fdset(actions.size());
+
+    if (actions.size() == 0 && _ledType == 0) {
+        // no display and no actions, nothing to do.
+        exit(0);
+    }
+
+    OLEDPage::SetHas4DirectionControls((inputFlags & 0x0F) == 0x0F);
+
+    statusPage = new FPPStatusOLEDPage();
+    OLEDPage::SetCurrentPage(statusPage);
+
+    long long lastUpdateTime = 0;
+    long long ntime = GetTime();
+    long long lastActionTime = GetTime();
+    while (true) {
+        bool forcedOff = currentStatus->forceOff;
+        if (OLEDPage::IsForcedOff() && !forcedOff) {
+            // turning back on
+            if (controlPin != "") {
+                printf("Re-enabling I2C Bus via pin: %s\n", controlPin.c_str());
+                const PinCapabilities& pin = PinCapabilities::getPinByName(controlPin);
+                pin.configPin("gpio", true);
+                pin.setValue(1);
+            }
+            OLEDPage::SetForcedOff(forcedOff);
+            currentStatus->displayOn = true;
+            OLEDPage::SetCurrentPage(statusPage);
+            lastActionTime = GetTime();
+        } else if (!OLEDPage::IsForcedOff() && forcedOff) {
+            if (currentStatus->displayOn) {
+                if (OLEDPage::GetOLEDType() != OLEDPage::OLEDType::NONE) {
+                    OLEDPage::displayOff();
+                }
+            }
+            if (controlPin != "") {
+                printf("Disabling I2C Bus via pin: %s\n", controlPin.c_str());
+                const PinCapabilities& pin = PinCapabilities::getPinByName(controlPin);
+                pin.configPin("gpio", true);
+                pin.setValue(0);
+            }
+            OLEDPage::SetForcedOff(forcedOff);
+            currentStatus->displayOn = false;
+            OLEDPage::SetCurrentPage(statusPage);
+        }
+        if (ntime > (lastUpdateTime + 1000000)) {
+            bool displayOn = currentStatus->displayOn;
+            if (OLEDPage::GetCurrentPage() && OLEDPage::GetCurrentPage()->doIteration(displayOn)) {
+                lastActionTime = GetTime();
+            }
+            currentStatus->displayOn = displayOn;
+            lastUpdateTime = ntime;
+        }
+        if (actions.empty()) {
+            sleep(1);
+            ntime = GetTime();
+        } else {
+            memset((void*)&fdset[0], 0, sizeof(struct pollfd) * actions.size());
+            int actionCount = 0;
+            for (int x = 0; x < actions.size(); x++) {
+                if (actions[x]->mode != "ain" && actions[x]->file >= 0) {
+                    fdset[actionCount].fd = actions[x]->file;
+                    fdset[actionCount].events = POLLIN | POLLPRI;
+                    actions[x]->pollIndex = actionCount;
+                    actionCount++;
+                }
+            }
+
+            if (actionCount) {
+                poll(&fdset[0], actionCount, needsPolling ? 100 : 5000);
+            } else {
+                usleep(100000);
+            }
+            ntime = GetTime();
+            for (int x = 0; x < actions.size(); x++) {
+                std::string action;
+                // printf("%x:   %s      f: %d    pi: %d\n", x, actions[x]->pin.c_str(), actions[x]->file, actions[x]->pollIndex);
+                if (actions[x]->mode == "ain") {
+                    lseek(actions[x]->file, 0, SEEK_SET);
+                    int len = read(actions[x]->file, vbuffer, 255);
+                    int v = atoi(vbuffer);
+                    action = actions[x]->checkAction(v, ntime);
+                } else if (actions[x]->file == -1) {
+                    action = actions[x]->checkAction(0, ntime);
+                } else if (fdset[actions[x]->pollIndex].revents) {
+                    int v = actions[x]->gpiodPin->readEventFromFile();
+                    action = actions[x]->checkAction(v, ntime);
+                }
+                if (action != "" && !currentStatus->displayOn) {
+                    // just turn the display on if button is hit
+                    if (!currentStatus->forceOff) {
+                        currentStatus->displayOn = true;
+                        OLEDPage::SetCurrentPage(statusPage);
+                        lastUpdateTime = 0;
+                        lastActionTime = ntime;
+                    } else if ((action == "Test" || action == "Test/Down") && ((ntime - lastActionTime) > 70000)) {
+                        printf("Action: %s\n", action.c_str());
+                        lastUpdateTime = 0;
+                        lastActionTime = ntime;
+                        if (OLEDPage::GetCurrentPage()) {
+                            OLEDPage::GetCurrentPage()->doAction(action);
+                        }
+                    }
+                } else if (action != "" && ((ntime - lastActionTime) > 70000)) { // account for some debounce time
+                    printf("Action: %s\n", action.c_str());
+                    // force immediate update
+                    lastUpdateTime = 0;
+                    lastActionTime = ntime;
+                    if (OLEDPage::GetCurrentPage()) {
+                        OLEDPage::GetCurrentPage()->doAction(action);
+                    }
+                }
+            }
+            if (ntime > (lastActionTime + 18000000000L)) {
+                // most likely the system time jumped due to NTP or RTC, we'll reset the counter
+                lastActionTime = ntime;
+            }
+            if (ntime > (lastActionTime + 180000000)) {
+                if (OLEDPage::GetCurrentPage() != statusPage) {
+                    OLEDPage::SetCurrentPage(statusPage);
+                }
+                OLEDPage::displayOff();
+                currentStatus->displayOn = false;
+            }
+        }
+    }
+}

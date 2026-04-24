@@ -1,0 +1,32 @@
+{
+  "name": "fpp-bootstrap",
+  "version": "1.0.0",
+  "main": "index.js",
+  "license": "MIT",
+  "devDependencies": {
+    "ansi-regex": "^6.1.0",
+    "autoprefixer": "^10.4.20",
+    "bootstrap": "^5.3.8",
+    "@popperjs/core": "^2.11.8",
+    "browser-sync": "^3.0.3",
+    "debug": "^4.3.7",
+    "engine.io": "^6.6.3",
+    "glob-parent": "^6.0.2",
+    "gulp": "^5.0.0",
+    "gulp-plumber": "^1.2.1",
+    "gulp-postcss": "^10.0.0",
+    "gulp-sass": "^5.1.0",
+    "gulp-sourcemaps": "^3.0.0",
+    "gulp-touch-fd": "^2.0.0",
+    "postcss": "^8.4.49",
+    "sass": "^1.83.0",
+    "socket.io": "^4.8.1",
+    "string-width": "^7.2.0",
+    "strip-ansi": "^7.1.0",
+    "tar": "^7.5.11",
+    "yargs-parser": "^21.1.1"
+  },
+  "overrides": {
+    "postcss": "^8.4.49"
+  }
+}
